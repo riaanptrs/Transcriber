@@ -1,0 +1,391 @@
+from __future__ import annotations
+
+import datetime as dt
+import queue
+import threading
+import time
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+try:
+    import numpy as np
+    import soundcard as sc
+    from faster_whisper import WhisperModel
+except ImportError as exc:  # Shown in the GUI if dependencies are missing.
+    np = None
+    sc = None
+    WhisperModel = None
+    IMPORT_ERROR = exc
+else:
+    IMPORT_ERROR = None
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+
+APP_TITLE = "System Audio Transcriber"
+SAMPLE_RATE = 48_000
+WHISPER_RATE = 16_000
+DEFAULT_SEGMENT_SECONDS = 15
+SILENCE_RMS = 0.003
+
+LANGUAGES = {
+    "Auto": None,
+    "English": "en",
+    "Portuguese": "pt",
+}
+
+MODELS = [
+    "small",
+    "medium",
+    "large-v3-turbo",
+    "large-v3",
+]
+
+
+@dataclass(frozen=True)
+class TranscriberConfig:
+    speaker_name: str
+    language: str | None
+    model_name: str
+    output_path: Path
+    segment_seconds: int = DEFAULT_SEGMENT_SECONDS
+
+
+class TranscriptionWorker(threading.Thread):
+    def __init__(
+        self,
+        config: TranscriberConfig,
+        on_status: Callable[[str], None],
+        on_text: Callable[[str], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        super().__init__(daemon=True)
+        self.config = config
+        self.on_status = on_status
+        self.on_text = on_text
+        self.on_error = on_error
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        try:
+            self._run_inner()
+        except Exception:
+            self.on_error(traceback.format_exc())
+
+    def _run_inner(self) -> None:
+        if sc is None or WhisperModel is None or np is None:
+            raise RuntimeError(f"Missing dependency: {IMPORT_ERROR}")
+
+        self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_header()
+
+        self.on_status(f"Loading {self.config.model_name}...")
+        model = WhisperModel(self.config.model_name, device="auto", compute_type="auto")
+
+        speaker = self._find_speaker(self.config.speaker_name)
+        self.on_status(f"Listening to {speaker.name}")
+
+        block_frames = int(SAMPLE_RATE * 0.5)
+        segment_frames = int(SAMPLE_RATE * self.config.segment_seconds)
+        collected: list[np.ndarray] = []
+        collected_frames = 0
+        started = time.monotonic()
+
+        with speaker.recorder(samplerate=SAMPLE_RATE, channels=2) as recorder:
+            while not self._stop_event.is_set():
+                frames = recorder.record(numframes=block_frames)
+                if frames is None or len(frames) == 0:
+                    continue
+
+                audio = np.asarray(frames, dtype=np.float32)
+                collected.append(audio)
+                collected_frames += len(audio)
+
+                if collected_frames < segment_frames:
+                    continue
+
+                chunk = np.concatenate(collected, axis=0)
+                collected = []
+                collected_frames = 0
+                chunk_start = time.monotonic() - started - self.config.segment_seconds
+                self._transcribe_chunk(model, chunk, max(0.0, chunk_start))
+
+        if collected:
+            chunk = np.concatenate(collected, axis=0)
+            chunk_start = time.monotonic() - started - (len(chunk) / SAMPLE_RATE)
+            self._transcribe_chunk(model, chunk, max(0.0, chunk_start))
+
+        self.on_status("Stopped")
+
+    def _find_speaker(self, name: str):
+        speakers = sc.all_speakers()
+        for speaker in speakers:
+            if speaker.name == name:
+                return speaker
+        return sc.default_speaker()
+
+    def _transcribe_chunk(self, model, audio: np.ndarray, chunk_start_seconds: float) -> None:
+        mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+        rms = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
+        if rms < SILENCE_RMS:
+            self.on_status("Listening... silence")
+            return
+
+        whisper_audio = resample_linear(mono, SAMPLE_RATE, WHISPER_RATE)
+        self.on_status("Transcribing...")
+
+        segments, info = model.transcribe(
+            whisper_audio,
+            language=self.config.language,
+            task="transcribe",
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+
+        lines: list[str] = []
+        for segment in segments:
+            text = segment.text.strip()
+            if not text:
+                continue
+            start = format_timestamp(chunk_start_seconds + float(segment.start))
+            end = format_timestamp(chunk_start_seconds + float(segment.end))
+            lines.append(f"[{start} - {end}] {text}")
+
+        if not lines:
+            self.on_status("Listening...")
+            return
+
+        detected = f" ({info.language})" if getattr(info, "language", None) else ""
+        text_block = "\n".join(lines)
+        with self.config.output_path.open("a", encoding="utf-8") as handle:
+            handle.write(text_block + "\n\n")
+
+        self.on_text(text_block + "\n")
+        self.on_status(f"Listening...{detected}")
+
+    def _write_header(self) -> None:
+        started_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.config.output_path.open("w", encoding="utf-8") as handle:
+            handle.write(f"# Transcript\n\nStarted: {started_at}\n\n")
+
+
+def resample_linear(audio: "np.ndarray", source_rate: int, target_rate: int) -> "np.ndarray":
+    if source_rate == target_rate:
+        return audio.astype(np.float32, copy=False)
+    duration = len(audio) / source_rate
+    source_positions = np.linspace(0.0, duration, num=len(audio), endpoint=False)
+    target_length = max(1, int(duration * target_rate))
+    target_positions = np.linspace(0.0, duration, num=target_length, endpoint=False)
+    return np.interp(target_positions, source_positions, audio).astype(np.float32)
+
+
+def format_timestamp(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def default_output_path() -> Path:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Path.cwd() / "transcripts" / f"transcript-{stamp}.md"
+
+
+class TranscriberApp(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("920x640")
+        self.minsize(780, 520)
+
+        self.worker: TranscriptionWorker | None = None
+        self.events: queue.Queue[tuple[str, str]] = queue.Queue()
+
+        self.speaker_var = tk.StringVar()
+        self.language_var = tk.StringVar(value="Auto")
+        self.model_var = tk.StringVar(value="large-v3-turbo")
+        self.segment_var = tk.IntVar(value=DEFAULT_SEGMENT_SECONDS)
+        self.output_var = tk.StringVar(value=str(default_output_path()))
+        self.status_var = tk.StringVar(value="Ready")
+
+        self._build_ui()
+        self._load_devices()
+        self.after(100, self._poll_events)
+
+        if IMPORT_ERROR is not None:
+            self._show_missing_deps()
+
+    def _build_ui(self) -> None:
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(self, padding=16)
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(1, weight=1)
+        top.columnconfigure(3, weight=1)
+
+        ttk.Label(top, text="Output device").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.device_combo = ttk.Combobox(top, textvariable=self.speaker_var, state="readonly")
+        self.device_combo.grid(row=0, column=1, sticky="ew", padx=(0, 16))
+
+        ttk.Button(top, text="Refresh", command=self._load_devices).grid(row=0, column=2, sticky="w", padx=(0, 16))
+
+        ttk.Label(top, text="Language").grid(row=0, column=3, sticky="w", padx=(0, 8))
+        ttk.Combobox(
+            top,
+            textvariable=self.language_var,
+            state="readonly",
+            values=list(LANGUAGES.keys()),
+            width=14,
+        ).grid(row=0, column=4, sticky="ew")
+
+        ttk.Label(top, text="Model").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(12, 0))
+        ttk.Combobox(
+            top,
+            textvariable=self.model_var,
+            state="readonly",
+            values=MODELS,
+        ).grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(12, 0))
+
+        ttk.Label(top, text="Chunk seconds").grid(row=1, column=2, sticky="w", padx=(0, 8), pady=(12, 0))
+        ttk.Spinbox(top, from_=5, to=60, textvariable=self.segment_var, width=8).grid(
+            row=1, column=3, sticky="w", pady=(12, 0)
+        )
+
+        output_frame = ttk.Frame(top)
+        output_frame.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        output_frame.columnconfigure(1, weight=1)
+        ttk.Label(output_frame, text="Transcript file").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(output_frame, textvariable=self.output_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        ttk.Button(output_frame, text="Choose", command=self._choose_output).grid(row=0, column=2)
+
+        transcript_frame = ttk.Frame(self, padding=(16, 0, 16, 0))
+        transcript_frame.grid(row=1, column=0, sticky="nsew")
+        transcript_frame.columnconfigure(0, weight=1)
+        transcript_frame.rowconfigure(0, weight=1)
+
+        self.transcript = tk.Text(transcript_frame, wrap="word", undo=False)
+        self.transcript.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(transcript_frame, orient="vertical", command=self.transcript.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.transcript.configure(yscrollcommand=scroll.set)
+
+        bottom = ttk.Frame(self, padding=16)
+        bottom.grid(row=2, column=0, sticky="ew")
+        bottom.columnconfigure(1, weight=1)
+
+        self.start_button = ttk.Button(bottom, text="Start", command=self._start)
+        self.start_button.grid(row=0, column=0, padx=(0, 8))
+        self.stop_button = ttk.Button(bottom, text="Stop", command=self._stop, state="disabled")
+        self.stop_button.grid(row=0, column=1, sticky="w")
+        ttk.Label(bottom, textvariable=self.status_var).grid(row=0, column=2, sticky="e")
+
+    def _load_devices(self) -> None:
+        if sc is None:
+            self.device_combo.configure(values=[])
+            return
+
+        try:
+            speakers = sc.all_speakers()
+            names = [speaker.name for speaker in speakers]
+            self.device_combo.configure(values=names)
+            default = sc.default_speaker()
+            self.speaker_var.set(default.name if default else (names[0] if names else ""))
+            self.status_var.set(f"Found {len(names)} output devices")
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"Could not list audio devices:\n\n{exc}")
+
+    def _choose_output(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save transcript",
+            defaultextension=".md",
+            filetypes=[("Markdown", "*.md"), ("Text", "*.txt"), ("All files", "*.*")],
+            initialfile=Path(self.output_var.get()).name,
+        )
+        if path:
+            self.output_var.set(path)
+
+    def _start(self) -> None:
+        if IMPORT_ERROR is not None:
+            self._show_missing_deps()
+            return
+        if self.worker is not None:
+            return
+        if not self.speaker_var.get():
+            messagebox.showwarning(APP_TITLE, "Choose an output device first.")
+            return
+
+        config = TranscriberConfig(
+            speaker_name=self.speaker_var.get(),
+            language=LANGUAGES[self.language_var.get()],
+            model_name=self.model_var.get(),
+            output_path=Path(self.output_var.get()).expanduser(),
+            segment_seconds=int(self.segment_var.get()),
+        )
+
+        self.transcript.delete("1.0", tk.END)
+        self._set_running(True)
+        self.worker = TranscriptionWorker(
+            config=config,
+            on_status=lambda text: self.events.put(("status", text)),
+            on_text=lambda text: self.events.put(("text", text)),
+            on_error=lambda text: self.events.put(("error", text)),
+        )
+        self.worker.start()
+
+    def _stop(self) -> None:
+        if self.worker is not None:
+            self.status_var.set("Stopping...")
+            self.worker.stop()
+
+    def _poll_events(self) -> None:
+        while True:
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+
+            if kind == "status":
+                self.status_var.set(value)
+            elif kind == "text":
+                self.transcript.insert(tk.END, value + "\n")
+                self.transcript.see(tk.END)
+            elif kind == "error":
+                self._set_running(False)
+                self.worker = None
+                messagebox.showerror(APP_TITLE, value)
+
+        if self.worker is not None and not self.worker.is_alive():
+            self._set_running(False)
+            self.worker = None
+
+        self.after(100, self._poll_events)
+
+    def _set_running(self, running: bool) -> None:
+        state = "disabled" if running else "normal"
+        self.start_button.configure(state=state)
+        self.stop_button.configure(state="normal" if running else "disabled")
+        self.device_combo.configure(state="disabled" if running else "readonly")
+
+    def _show_missing_deps(self) -> None:
+        messagebox.showinfo(
+            APP_TITLE,
+            "Python packages are not installed yet.\n\n"
+            "Run these commands in this folder:\n\n"
+            "python -m venv .venv\n"
+            ".\\.venv\\Scripts\\Activate.ps1\n"
+            "python -m pip install --upgrade pip\n"
+            "python -m pip install -r requirements.txt",
+        )
+
+
+if __name__ == "__main__":
+    app = TranscriberApp()
+    app.mainloop()
