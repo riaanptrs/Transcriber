@@ -88,8 +88,8 @@ class TranscriptionWorker(threading.Thread):
         self.on_status(f"Loading {self.config.model_name}...")
         model = WhisperModel(self.config.model_name, device="auto", compute_type="auto")
 
-        speaker = self._find_speaker(self.config.speaker_name)
-        self.on_status(f"Listening to {speaker.name}")
+        recorder_device = self._find_loopback_recorder(self.config.speaker_name)
+        self.on_status(f"Listening to {recorder_device.name}")
 
         block_frames = int(SAMPLE_RATE * 0.5)
         segment_frames = int(SAMPLE_RATE * self.config.segment_seconds)
@@ -97,7 +97,7 @@ class TranscriptionWorker(threading.Thread):
         collected_frames = 0
         started = time.monotonic()
 
-        with speaker.recorder(samplerate=SAMPLE_RATE, channels=2) as recorder:
+        with recorder_device.recorder(samplerate=SAMPLE_RATE, channels=2) as recorder:
             while not self._stop_event.is_set():
                 frames = recorder.record(numframes=block_frames)
                 if frames is None or len(frames) == 0:
@@ -123,12 +123,23 @@ class TranscriptionWorker(threading.Thread):
 
         self.on_status("Stopped")
 
-    def _find_speaker(self, name: str):
-        speakers = sc.all_speakers()
-        for speaker in speakers:
-            if speaker.name == name:
-                return speaker
-        return sc.default_speaker()
+    def _find_loopback_recorder(self, name: str):
+        try:
+            return sc.get_microphone(name, include_loopback=True)
+        except Exception:
+            pass
+
+        for microphone in sc.all_microphones(include_loopback=True):
+            if microphone.name == name:
+                return microphone
+
+        default_speaker = sc.default_speaker()
+        if default_speaker is not None:
+            return sc.get_microphone(default_speaker.name, include_loopback=True)
+
+        raise RuntimeError(
+            "Could not open a Windows loopback recorder for the selected output device."
+        )
 
     def _transcribe_chunk(self, model, audio: np.ndarray, chunk_start_seconds: float) -> None:
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
