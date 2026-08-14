@@ -5,9 +5,11 @@ import queue
 import threading
 import time
 import traceback
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 try:
     import numpy as np
@@ -204,9 +206,16 @@ def format_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def default_output_path() -> Path:
+def safe_filename_part(value: str) -> str:
+    safe = "".join(char if char.isalnum() or char in {"-", "_"} else "-" for char in value)
+    safe = "-".join(part for part in safe.split("-") if part)
+    return safe[:60] or "transcript"
+
+
+def default_output_path(label: str | None = None) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    return Path.cwd() / "transcripts" / f"transcript-{stamp}.md"
+    name = f"{safe_filename_part(label)}-{stamp}.md" if label else f"transcript-{stamp}.md"
+    return Path.cwd() / "transcripts" / name
 
 
 class TranscriberApp(tk.Tk):
@@ -223,6 +232,7 @@ class TranscriberApp(tk.Tk):
         self.language_var = tk.StringVar(value="Auto")
         self.model_var = tk.StringVar(value="large-v3-turbo")
         self.segment_var = tk.IntVar(value=DEFAULT_SEGMENT_SECONDS)
+        self.url_var = tk.StringVar()
         self.output_var = tk.StringVar(value=str(default_output_path()))
         self.status_var = tk.StringVar(value="Ready")
 
@@ -270,8 +280,15 @@ class TranscriberApp(tk.Tk):
             row=1, column=3, sticky="w", pady=(12, 0)
         )
 
+        url_frame = ttk.Frame(top)
+        url_frame.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        url_frame.columnconfigure(1, weight=1)
+        ttk.Label(url_frame, text="Source URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(url_frame, textvariable=self.url_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        ttk.Button(url_frame, text="Open", command=self._open_url).grid(row=0, column=2)
+
         output_frame = ttk.Frame(top)
-        output_frame.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        output_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(12, 0))
         output_frame.columnconfigure(1, weight=1)
         ttk.Label(output_frame, text="Transcript file").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(output_frame, textvariable=self.output_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
@@ -322,6 +339,25 @@ class TranscriberApp(tk.Tk):
         )
         if path:
             self.output_var.set(path)
+
+    def _open_url(self) -> None:
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning(APP_TITLE, "Paste a URL first.")
+            return
+
+        if "://" not in url:
+            url = f"https://{url}"
+            self.url_var.set(url)
+
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            messagebox.showwarning(APP_TITLE, "Paste a valid http or https URL.")
+            return
+
+        self.output_var.set(str(default_output_path(parsed.netloc)))
+        webbrowser.open(url)
+        self.status_var.set("URL opened. Press Start when audio is playing.")
 
     def _start(self) -> None:
         if IMPORT_ERROR is not None:
