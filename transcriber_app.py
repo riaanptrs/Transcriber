@@ -23,6 +23,14 @@ except ImportError as exc:  # Shown in the GUI if dependencies are missing.
 else:
     IMPORT_ERROR = None
 
+try:
+    import yt_dlp
+except ImportError as exc:
+    yt_dlp = None
+    YTDLP_IMPORT_ERROR = exc
+else:
+    YTDLP_IMPORT_ERROR = None
+
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -54,6 +62,20 @@ class TranscriberConfig:
     model_name: str
     output_path: Path
     segment_seconds: int = DEFAULT_SEGMENT_SECONDS
+
+
+@dataclass(frozen=True)
+class FileTranscriberConfig:
+    audio_path: Path
+    language: str | None
+    model_name: str
+    output_path: Path
+
+
+@dataclass(frozen=True)
+class AudioDownloadConfig:
+    url: str
+    output_dir: Path
 
 
 class TranscriptionWorker(threading.Thread):
@@ -189,6 +211,136 @@ class TranscriptionWorker(threading.Thread):
             handle.write(f"# Transcript\n\nStarted: {started_at}\n\n")
 
 
+class FileTranscriptionWorker(threading.Thread):
+    def __init__(
+        self,
+        config: FileTranscriberConfig,
+        on_status: Callable[[str], None],
+        on_text: Callable[[str], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        super().__init__(daemon=True)
+        self.config = config
+        self.on_status = on_status
+        self.on_text = on_text
+        self.on_error = on_error
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        try:
+            self._run_inner()
+        except Exception:
+            self.on_error(traceback.format_exc())
+
+    def _run_inner(self) -> None:
+        if WhisperModel is None:
+            raise RuntimeError(f"Missing dependency: {IMPORT_ERROR}")
+        if not self.config.audio_path.exists():
+            raise RuntimeError(f"Audio file does not exist: {self.config.audio_path}")
+
+        self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
+        started_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self.config.output_path.open("w", encoding="utf-8") as handle:
+            handle.write(
+                f"# Transcript\n\nStarted: {started_at}\n\n"
+                f"Source file: {self.config.audio_path}\n\n"
+            )
+
+        self.on_status(f"Loading {self.config.model_name} on CPU...")
+        model = WhisperModel(self.config.model_name, device="cpu", compute_type="int8")
+        self.on_status(f"Transcribing {self.config.audio_path.name}...")
+
+        segments, info = model.transcribe(
+            str(self.config.audio_path),
+            language=self.config.language,
+            task="transcribe",
+            beam_size=5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+
+        for segment in segments:
+            if self._stop_event.is_set():
+                self.on_status("Stopped")
+                return
+
+            text = segment.text.strip()
+            if not text:
+                continue
+
+            start = format_timestamp(float(segment.start))
+            end = format_timestamp(float(segment.end))
+            line = f"[{start} - {end}] {text}"
+            with self.config.output_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            self.on_text(line + "\n")
+
+        detected = f" ({info.language})" if getattr(info, "language", None) else ""
+        self.on_status(f"Done{detected}")
+
+
+class AudioDownloadWorker(threading.Thread):
+    def __init__(
+        self,
+        config: AudioDownloadConfig,
+        on_status: Callable[[str], None],
+        on_done: Callable[[Path], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        super().__init__(daemon=True)
+        self.config = config
+        self.on_status = on_status
+        self.on_done = on_done
+        self.on_error = on_error
+
+    def run(self) -> None:
+        try:
+            self._run_inner()
+        except Exception:
+            self.on_error(traceback.format_exc())
+
+    def _run_inner(self) -> None:
+        if yt_dlp is None:
+            raise RuntimeError(f"Missing dependency: {YTDLP_IMPORT_ERROR}")
+
+        self.config.output_dir.mkdir(parents=True, exist_ok=True)
+        before = {path.resolve() for path in self.config.output_dir.glob("*") if path.is_file()}
+
+        def progress_hook(status: dict) -> None:
+            if status.get("status") == "downloading":
+                percent = status.get("_percent_str", "").strip()
+                speed = status.get("_speed_str", "").strip()
+                self.on_status(f"Getting audio... {percent} {speed}".strip())
+            elif status.get("status") == "finished":
+                self.on_status("Audio downloaded. Finalizing...")
+
+        options = {
+            "format": "bestaudio/best",
+            "noplaylist": True,
+            "outtmpl": str(self.config.output_dir / "%(title).150B-%(id)s.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "progress_hooks": [progress_hook],
+        }
+
+        self.on_status("Getting audio...")
+        with yt_dlp.YoutubeDL(options) as downloader:
+            info = downloader.extract_info(self.config.url, download=True)
+            prepared = Path(downloader.prepare_filename(info)).resolve()
+
+        candidates = [path for path in self.config.output_dir.glob("*") if path.is_file()]
+        new_files = [path for path in candidates if path.resolve() not in before]
+        audio_path = newest_file(new_files) or (prepared if prepared.exists() else newest_file(candidates))
+        if audio_path is None:
+            raise RuntimeError("Audio download finished, but no output file was found.")
+
+        self.on_status(f"Audio ready: {audio_path.name}")
+        self.on_done(audio_path)
+
+
 def resample_linear(audio: "np.ndarray", source_rate: int, target_rate: int) -> "np.ndarray":
     if source_rate == target_rate:
         return audio.astype(np.float32, copy=False)
@@ -218,6 +370,16 @@ def default_output_path(label: str | None = None) -> Path:
     return Path.cwd() / "transcripts" / name
 
 
+def default_audio_dir() -> Path:
+    return Path.cwd() / "downloads"
+
+
+def newest_file(paths: list[Path]) -> Path | None:
+    if not paths:
+        return None
+    return max(paths, key=lambda path: path.stat().st_mtime)
+
+
 class TranscriberApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -233,6 +395,7 @@ class TranscriberApp(tk.Tk):
         self.model_var = tk.StringVar(value="large-v3-turbo")
         self.segment_var = tk.IntVar(value=DEFAULT_SEGMENT_SECONDS)
         self.url_var = tk.StringVar()
+        self.source_file_var = tk.StringVar()
         self.output_var = tk.StringVar(value=str(default_output_path()))
         self.status_var = tk.StringVar(value="Ready")
 
@@ -285,10 +448,21 @@ class TranscriberApp(tk.Tk):
         url_frame.columnconfigure(1, weight=1)
         ttk.Label(url_frame, text="Source URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(url_frame, textvariable=self.url_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Button(url_frame, text="Open", command=self._open_url).grid(row=0, column=2)
+        ttk.Button(url_frame, text="Open", command=self._open_url).grid(row=0, column=2, padx=(0, 8))
+        self.get_audio_button = ttk.Button(url_frame, text="Get Audio", command=self._get_audio)
+        self.get_audio_button.grid(row=0, column=3)
+
+        file_frame = ttk.Frame(top)
+        file_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        file_frame.columnconfigure(1, weight=1)
+        ttk.Label(file_frame, text="Audio file").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(file_frame, textvariable=self.source_file_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        ttk.Button(file_frame, text="Choose", command=self._choose_audio_file).grid(row=0, column=2, padx=(0, 8))
+        self.transcribe_file_button = ttk.Button(file_frame, text="Transcribe File", command=self._transcribe_file)
+        self.transcribe_file_button.grid(row=0, column=3)
 
         output_frame = ttk.Frame(top)
-        output_frame.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        output_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(12, 0))
         output_frame.columnconfigure(1, weight=1)
         ttk.Label(output_frame, text="Transcript file").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(output_frame, textvariable=self.output_var).grid(row=0, column=1, sticky="ew", padx=(0, 8))
@@ -309,7 +483,7 @@ class TranscriberApp(tk.Tk):
         bottom.grid(row=2, column=0, sticky="ew")
         bottom.columnconfigure(1, weight=1)
 
-        self.start_button = ttk.Button(bottom, text="Start", command=self._start)
+        self.start_button = ttk.Button(bottom, text="Start Capture", command=self._start)
         self.start_button.grid(row=0, column=0, padx=(0, 8))
         self.stop_button = ttk.Button(bottom, text="Stop", command=self._stop, state="disabled")
         self.stop_button.grid(row=0, column=1, sticky="w")
@@ -359,6 +533,77 @@ class TranscriberApp(tk.Tk):
         webbrowser.open(url)
         self.status_var.set("URL opened. Press Start when audio is playing.")
 
+    def _get_audio(self) -> None:
+        if self.worker is not None:
+            return
+
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning(APP_TITLE, "Paste a URL first.")
+            return
+
+        if "://" not in url:
+            url = f"https://{url}"
+            self.url_var.set(url)
+
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            messagebox.showwarning(APP_TITLE, "Paste a valid http or https URL.")
+            return
+
+        self.output_var.set(str(default_output_path(parsed.netloc)))
+        self._set_running(True)
+        self.worker = AudioDownloadWorker(
+            config=AudioDownloadConfig(url=url, output_dir=default_audio_dir()),
+            on_status=lambda text: self.events.put(("status", text)),
+            on_done=lambda path: self.events.put(("download_done", str(path))),
+            on_error=lambda text: self.events.put(("error", text)),
+        )
+        self.worker.start()
+
+    def _choose_audio_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose audio or video file",
+            filetypes=[
+                ("Media files", "*.mp3 *.m4a *.wav *.mp4 *.mkv *.webm *.opus *.ogg *.flac *.aac"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+
+        self.source_file_var.set(path)
+        self.output_var.set(str(default_output_path(Path(path).stem)))
+
+    def _transcribe_file(self) -> None:
+        if self.worker is not None:
+            return
+        if IMPORT_ERROR is not None:
+            self._show_missing_deps()
+            return
+
+        audio_path = Path(self.source_file_var.get()).expanduser()
+        if not audio_path.exists():
+            messagebox.showwarning(APP_TITLE, "Choose an audio or video file first.")
+            return
+
+        config = FileTranscriberConfig(
+            audio_path=audio_path,
+            language=LANGUAGES[self.language_var.get()],
+            model_name=self.model_var.get(),
+            output_path=Path(self.output_var.get()).expanduser(),
+        )
+
+        self.transcript.delete("1.0", tk.END)
+        self._set_running(True)
+        self.worker = FileTranscriptionWorker(
+            config=config,
+            on_status=lambda text: self.events.put(("status", text)),
+            on_text=lambda text: self.events.put(("text", text)),
+            on_error=lambda text: self.events.put(("error", text)),
+        )
+        self.worker.start()
+
     def _start(self) -> None:
         if IMPORT_ERROR is not None:
             self._show_missing_deps()
@@ -404,6 +649,11 @@ class TranscriberApp(tk.Tk):
             elif kind == "text":
                 self.transcript.insert(tk.END, value + "\n")
                 self.transcript.see(tk.END)
+            elif kind == "download_done":
+                self.source_file_var.set(value)
+                self.status_var.set("Audio ready. Click Transcribe File.")
+                self._set_running(False)
+                self.worker = None
             elif kind == "error":
                 self._set_running(False)
                 self.worker = None
@@ -420,6 +670,8 @@ class TranscriberApp(tk.Tk):
         self.start_button.configure(state=state)
         self.stop_button.configure(state="normal" if running else "disabled")
         self.device_combo.configure(state="disabled" if running else "readonly")
+        self.get_audio_button.configure(state=state)
+        self.transcribe_file_button.configure(state=state)
 
     def _show_missing_deps(self) -> None:
         messagebox.showinfo(
