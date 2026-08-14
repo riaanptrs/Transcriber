@@ -85,8 +85,8 @@ class TranscriptionWorker(threading.Thread):
         self.config.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_header()
 
-        self.on_status(f"Loading {self.config.model_name}...")
-        model = WhisperModel(self.config.model_name, device="auto", compute_type="auto")
+        self.on_status(f"Loading {self.config.model_name} on CPU...")
+        model = WhisperModel(self.config.model_name, device="cpu", compute_type="int8")
 
         recorder_device = self._find_loopback_recorder(self.config.speaker_name)
         self.on_status(f"Listening to {recorder_device.name}")
